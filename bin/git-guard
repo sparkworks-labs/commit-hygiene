@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""git-guard: a shell-command hook that makes the agent ask before `git push`.
+
+Claude Code: PreToolUse hook on the Bash tool. Cursor: beforeShellExecution hook. Reads the hook's JSON on stdin.
+A command that pushes gets an "ask" answer, so the tool shows its approval prompt; a force-push or a push that
+deletes remote refs gets its own warning. Every other command passes through with no output.
+
+Exit status is always 0, so a bad payload never breaks the calling tool.
+"""
+import json
+import os
+import re
+import shlex
+import sys
+
+SEPARATORS = {";", "&", "&&", "|", "||", "|&", "(", ")", "`", "\n", ";;"}
+# Words that can come before the real command in a simple command.
+PREFIXES = {"sudo", "env", "command", "exec", "nohup", "time", "nice", "builtin", "!", "{", "}",
+            "if", "then", "elif", "else", "do", "while", "until"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+# git options that take their value as the next word.
+GIT_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"}
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+FORCE_FLAGS = {"--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete", "--prune"}
+
+PUSH_REASON = "git-guard: this command pushes to a remote. Run it only if the user asked for a push."
+FORCE_REASON = ("git-guard: this is a force-push or deletes remote refs, which can lose commits on the remote. "
+                "Run it only if the user asked for exactly this.")
+
+
+def tokens(cmd):
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()`\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    return list(lex)
+
+
+def simple_commands(words):
+    current = []
+    for w in words:
+        if w in SEPARATORS:
+            if current:
+                yield current
+            current = []
+        else:
+            current.append(w)
+    if current:
+        yield current
+
+
+def strip_prefixes(words):
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if ASSIGNMENT.match(w):
+            i += 1
+        elif w in PREFIXES:
+            i += 1
+            # Options of sudo, env, nice and the like.
+            while i < len(words) and words[i].startswith("-"):
+                i += 1
+        else:
+            break
+    return words[i:]
+
+
+def push_args(words):
+    """Arguments after `push` when `words` is a git push command, else None."""
+    if not words or os.path.basename(words[0]) != "git":
+        return None
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        i += 2 if words[i] in GIT_VALUE_OPTS else 1
+    if i < len(words) and words[i] == "push":
+        return words[i + 1:]
+    return None
+
+
+def is_force(args):
+    for a in args:
+        if a == "--":
+            continue
+        if a in FORCE_FLAGS or a.split("=", 1)[0] in FORCE_FLAGS:
+            return True
+        if re.match(r"^-[a-zA-Z]*[fd]", a) and not a.startswith("--"):
+            return True
+        if a.startswith("+") or (a.startswith(":") and len(a) > 1):
+            return True
+    return False
+
+
+def check(cmd, depth=0):
+    """None, "push" or "force" for a shell command string."""
+    try:
+        words = tokens(cmd)
+    except ValueError:
+        # Unbalanced quotes: decide on the raw text and lean towards asking.
+        if re.search(r"\bgit\b.*\bpush\b", cmd, re.S):
+            return "force" if re.search(r"\s(-[a-zA-Z]*[fd]\b|--force|--mirror|--delete|\+)", cmd) else "push"
+        return None
+    worst = None
+    for simple in simple_commands(words):
+        words = strip_prefixes(simple)
+        if not words:
+            continue
+        name = os.path.basename(words[0])
+        found = None
+        if name in SHELLS and depth < 3:
+            for j, w in enumerate(words[1:-1], 1):
+                if re.match(r"^-[a-zA-Z]*c[a-zA-Z]*$", w):
+                    found = check(words[j + 1], depth + 1)
+                    break
+        elif name == "eval" and depth < 3:
+            found = check(" ".join(words[1:]), depth + 1)
+        else:
+            args = push_args(words)
+            if args is not None:
+                found = "force" if is_force(args) else "push"
+        if found == "force":
+            return "force"
+        worst = worst or found
+    return worst
+
+
+def main():
+    try:
+        data = json.load(sys.stdin)
+    except (ValueError, OSError):
+        return
+    if not isinstance(data, dict):
+        return
+    # Cursor sends hook_event_name too (beforeShellExecution), so only PreToolUse means Claude Code.
+    event = data.get("hook_event_name")
+    is_claude = event == "PreToolUse" or (event is None and "tool_input" in data)
+    if is_claude:
+        if data.get("tool_name") not in (None, "Bash"):
+            return
+        tool_input = data.get("tool_input")
+        cmd = tool_input.get("command") if isinstance(tool_input, dict) else None
+    else:
+        cmd = data.get("command")
+    if not isinstance(cmd, str) or not cmd.strip():
+        return
+    found = check(cmd)
+    if not found:
+        return
+    reason = FORCE_REASON if found == "force" else PUSH_REASON
+    if is_claude:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                                 "permissionDecisionReason": reason}}))
+    else:
+        print(json.dumps({"permission": "ask", "user_message": reason, "agent_message": reason}))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass
+    sys.exit(0)

@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.env
+# A terms file kept inside a checkout must never be committed.
+terms

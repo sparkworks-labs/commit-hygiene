@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""commit-hygiene: scan changes for things that should not be committed.
+
+  commit-hygiene [--staged]        scan lines added in the staged changes (default)
+  commit-hygiene --all             scan every tracked and untracked (not ignored) file, whole content
+  commit-hygiene --message FILE    scan a commit message file (for a commit-msg hook)
+
+Options:
+  --terms FILE   company terms file; turns the company rule on for this run
+  --quiet        print errors only
+
+Exit 0 when there are no errors (warnings are advisory), 1 when there are errors, 2 on a usage or git error.
+
+Suppress a finding on one line with a `commit-hygiene:allow` comment. For a whole file or folder, add
+`<rule>: <path-glob>` lines to `.commit-hygiene` at the repo root, e.g. `AI/tool mention: docs/*`.
+
+The company rule runs when `.commit-hygiene` has `enable: company` or --terms is given. Terms come from --terms,
+then COMMIT_HYGIENE_TERMS, then $XDG_CONFIG_HOME/commit-hygiene/terms (default ~/.config/commit-hygiene/terms).
+One term per line, whole word, case-insensitive; `#` starts a comment.
+"""
+import fnmatch
+import os
+import re
+import subprocess
+import sys
+
+# Placeholder user names that are fine to commit in example paths.
+PLACEHOLDER_USERS = r"(?!(?:Shared|Public|you|user|username|example)[\\/])"
+AI_TOOLS = r"claude|copilot|chatgpt|openai|anthropic|cursor|codex|gemini|aider|devin|windsurf|codeium|tabnine"
+
+ERRORS = [
+    ("home path", re.compile(
+        r"/Users/" + PLACEHOLDER_USERS + r"[A-Za-z0-9._-]+/"
+        r"|/home/" + PLACEHOLDER_USERS + r"[a-z0-9._-]+/"
+        r"|\b[A-Za-z]:\\{1,2}Users\\{1,2}" + PLACEHOLDER_USERS + r"[A-Za-z0-9._-]+\\")),
+    ("AI attribution", re.compile(
+        r"^\s*co-authored[- ]by:.*\b(" + AI_TOOLS + r")\b"
+        r"|\bgenerated (with|by|using) \[?(" + AI_TOOLS + r")\b"
+        r"|\U0001F916 generated"
+        r"|noreply@anthropic\.com", re.I)),
+    ("token", re.compile(
+        r"\bgh[pousr]_[A-Za-z0-9]{30,}"            # GitHub
+        r"|\bgithub_pat_[A-Za-z0-9_]{40,}"
+        r"|\bglpat-[A-Za-z0-9_-]{20,}"             # GitLab
+        r"|\bATATT3[A-Za-z0-9_=-]{30,}"            # Atlassian
+        r"|\bsk-ant-[A-Za-z0-9_-]{20,}"            # Anthropic
+        r"|\bsk-(proj-)?[A-Za-z0-9_-]{32,}"        # OpenAI
+        r"|\bxox[abposr]-[A-Za-z0-9-]{10,}"        # Slack
+        r"|\b(AKIA|ASIA)[0-9A-Z]{16}\b"            # AWS access key id
+        r"|\bAIza[0-9A-Za-z_-]{35}"                # Google API key
+        r"|\b[rs]k_live_[0-9A-Za-z]{20,}"          # Stripe live key
+        r"|\bnpm_[A-Za-z0-9]{36}"                  # npm
+        r"|-----BEGIN [A-Z ]*PRIVATE KEY")),
+    ("personal email", re.compile(
+        r"[A-Za-z0-9._%+-]+@(gmail\.com|googlemail\.com|yahoo\.[a-z.]+|outlook\.com|hotmail\.com|live\.com"
+        r"|icloud\.com|me\.com|aol\.com|proton\.me|protonmail\.com)\b", re.I)),
+]
+WARNS = [
+    ("debug log", re.compile(r"^\s*(console\.(log|debug)\(|debugger;|print\(f?[\"']DEBUG)")),
+    ("AI/tool mention", re.compile(r"\b(claude|chatgpt|copilot|anthropic|openai)\b", re.I)),
+]
+SKIP_FILES = re.compile(r"(\.lock|lock\.json|\.svg|\.png|\.jpe?g|\.gif|\.ico|\.snap|\.min\.js)$|(^|/)dist/")
+# Agent and editor config is where tool names belong.
+AI_OK_PATHS = re.compile(r"(^|/)\.(cursor|claude)/|(^|/)(agents|skills)/|(^|/)(AGENTS|CLAUDE)\.md$")
+ALLOW_MARK = "commit-hygiene:allow"
+CONFIG = ".commit-hygiene"
+
+
+class GitError(Exception):
+    pass
+
+
+def git(*args, cwd=None):
+    r = subprocess.run(["git", *args], capture_output=True, text=True, cwd=cwd)
+    if r.returncode != 0:
+        raise GitError(r.stderr.strip() or f"git {args[0]} failed")
+    return r.stdout
+
+
+def repo_root():
+    return git("rev-parse", "--show-toplevel").strip()
+
+
+def staged_lines(root):
+    """(path, line_no, text) for each added line in the index, and the set of added or renamed paths."""
+    out = git("-c", "core.quotePath=false", "diff", "--cached", "-U0", "--no-color", "--no-ext-diff",
+              "--src-prefix=a/", "--dst-prefix=b/", cwd=root)
+    lines, paths = [], set()
+    path, new_no, old_left, new_left = None, 0, 0, 0
+    for line in out.splitlines():
+        if old_left > 0 or new_left > 0:
+            if line.startswith("+"):
+                new_no += 1
+                new_left -= 1
+                if path:
+                    lines.append((path, new_no, line[1:]))
+            elif line.startswith("-"):
+                old_left -= 1
+            elif line.startswith(" "):
+                new_no += 1
+                old_left -= 1
+                new_left -= 1
+            continue
+        if line.startswith("+++ "):
+            name = line[4:]
+            if name.startswith('"') and name.endswith('"'):
+                name = name[1:-1]
+            path = name[2:] if name.startswith("b/") else None
+            if path:
+                paths.add(path)
+            continue
+        m = re.match(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+        if m:
+            old_left = int(m.group(1)) if m.group(1) is not None else 1
+            new_no = int(m.group(2)) - 1
+            new_left = int(m.group(3)) if m.group(3) is not None else 1
+    return lines, paths
+
+
+def tree_lines(root):
+    """Every line of every tracked and untracked (not ignored) text file."""
+    names = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", cwd=root).split("\0")
+    lines, paths = [], set()
+    for name in sorted(set(filter(None, names))):
+        full = os.path.join(root, name)
+        if not os.path.isfile(full) or os.path.islink(full):
+            continue
+        paths.add(name)
+        try:
+            with open(full, encoding="utf-8") as f:
+                text = f.read()
+        except (UnicodeDecodeError, OSError):
+            continue
+        lines.extend((name, i, t) for i, t in enumerate(text.splitlines(), 1))
+    return lines, paths
+
+
+def message_lines(path):
+    """Lines of a commit message file, without git's comment lines and anything below the scissors line."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    out = []
+    for i, line in enumerate(text.splitlines(), 1):
+        if re.match(r"^# -+ >8 -+$", line):
+            break
+        if not line.startswith("#"):
+            out.append(("commit message", i, line))
+    return out
+
+
+def read_config(root):
+    """(allow rules as (label, glob), enabled rule names) from .commit-hygiene at the repo root."""
+    rules, enabled = [], set()
+    f = os.path.join(root, CONFIG) if root else None
+    if not f or not os.path.isfile(f):
+        return rules, enabled
+    with open(f, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#") or ":" not in line:
+                continue
+            label, glob = (s.strip() for s in line.rsplit(":", 1))
+            if label == "enable":
+                enabled.add(glob)
+            else:
+                rules.append((label, glob))
+    return rules, enabled
+
+
+def terms_path(flag):
+    if flag:
+        return os.path.expanduser(flag)
+    env = os.environ.get("COMMIT_HYGIENE_TERMS")
+    if env:
+        return os.path.expanduser(env)
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "commit-hygiene", "terms")
+
+
+def company_regex(path):
+    """Regex for the terms in `path`; None when it has no terms. Raises OSError when it can't be read."""
+    parts = []
+    with open(path, encoding="utf-8") as f:
+        for t in f:
+            t = t.strip()
+            if t and not t.startswith("#"):
+                left = r"(?<![A-Za-z0-9])" if t[0].isalnum() else ""
+                right = r"(?![A-Za-z0-9])" if t[-1].isalnum() else ""
+                parts.append(left + re.escape(t) + right)
+    return re.compile("|".join(parts), re.I) if parts else None
+
+
+def allowed(rules, label, path):
+    return any(label == l and fnmatch.fnmatch(path, g) for l, g in rules)
+
+
+def parse_args(argv):
+    opts = {"mode": "staged", "message": None, "terms": None, "quiet": False}
+    it = iter(argv)
+    for a in it:
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            sys.exit(0)
+        elif a == "--staged":
+            opts["mode"] = "staged"
+        elif a == "--all":
+            opts["mode"] = "all"
+        elif a == "--quiet":
+            opts["quiet"] = True
+        elif a in ("--message", "--terms"):
+            value = next(it, None)
+            if value is None:
+                raise SystemExit(f"commit-hygiene: {a} needs a file")
+            if a == "--message":
+                opts["mode"], opts["message"] = "message", value
+            else:
+                opts["terms"] = value
+        elif a.startswith("--message=") or a.startswith("--terms="):
+            key, value = a[2:].split("=", 1)
+            if key == "message":
+                opts["mode"] = "message"
+            opts[key] = value
+        else:
+            raise SystemExit(f"commit-hygiene: unknown argument {a}\nRun commit-hygiene --help for usage.")
+    return opts
+
+
+def main(argv):
+    try:
+        opts = parse_args(argv)
+    except SystemExit as e:
+        if e.code not in (0, None):
+            print(e.code, file=sys.stderr)
+            return 2
+        raise
+    try:
+        if opts["mode"] == "message":
+            try:
+                root = repo_root()
+            except (GitError, OSError):
+                root = None
+            lines, paths = message_lines(opts["message"]), set()
+        else:
+            root = repo_root()
+            lines, paths = staged_lines(root) if opts["mode"] == "staged" else tree_lines(root)
+    except (GitError, OSError) as e:
+        print(f"commit-hygiene: {e}", file=sys.stderr)
+        return 2
+
+    rules, enabled = read_config(root)
+    errs = warns = 0
+    company = None
+    if opts["terms"] or "company" in enabled:
+        path = terms_path(opts["terms"])
+        try:
+            company = company_regex(path)
+            if company is None:
+                errs += 1
+                print("ERROR company: the terms file has no terms")
+        except OSError:
+            errs += 1
+            print("ERROR company: terms file not found; set COMMIT_HYGIENE_TERMS or pass --terms")
+
+    for path in sorted(paths):
+        if company and company.search(path) and not allowed(rules, "company", path):
+            errs += 1
+            print(f"ERROR company: {path} (file path)")
+
+    checks = ERRORS + ([("company", company)] if company else [])
+    if opts["mode"] == "message":
+        # Sign-off and co-author trailers carry real addresses on purpose.
+        checks = [c for c in checks if c[0] != "personal email"]
+    for path, line_no, text in lines:
+        if SKIP_FILES.search(path) or ALLOW_MARK in text:
+            continue
+        line_errs = 0
+        for label, rx in checks:
+            if rx.search(text) and not allowed(rules, label, path):
+                line_errs += 1
+                # Location only: the line may hold a secret.
+                print(f"ERROR {label}: {path}:{line_no}")
+        errs += line_errs
+        # Warnings print the line, so skip them where an error was found.
+        if opts["quiet"] or line_errs:
+            continue
+        for label, rx in WARNS:
+            if label == "AI/tool mention" and AI_OK_PATHS.search(path):
+                continue
+            if rx.search(text) and not allowed(rules, label, path):
+                warns += 1
+                print(f"WARN  {label}: {path}:{line_no}: {text.strip()[:100]}")
+    if not opts["quiet"] or errs:
+        print(f"commit-hygiene: {errs} error(s), {warns} warning(s)")
+    return 1 if errs else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

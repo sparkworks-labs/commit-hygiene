@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""install-git-hooks: add commit-hygiene as the pre-commit and commit-msg hooks of the current repo.
+
+  install-git-hooks              install into the repo you are in
+  install-git-hooks --uninstall  remove the hooks this script installed
+
+Writes to the folder git uses for hooks (honours core.hooksPath). An existing hook that this script did not write
+is left alone; the line to add to it is printed instead.
+"""
+import os
+import shlex
+import subprocess
+import sys
+
+MARK = "# installed by commit-hygiene install-git-hooks"
+SCANNER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "commit-hygiene")
+HOOKS = {
+    "pre-commit": "--staged",
+    "commit-msg": '--message "$1"',
+}
+
+
+def hooks_dir():
+    r = subprocess.run(["git", "rev-parse", "--git-path", "hooks"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit("install-git-hooks: not inside a git repository")
+    return os.path.abspath(r.stdout.strip())
+
+
+def hook_line(args):
+    return f"{shlex.quote(SCANNER)} {args} || exit $?"
+
+
+def is_ours(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return MARK in f.read()
+    except OSError:
+        return False
+
+
+def install(folder, top):
+    os.makedirs(folder, exist_ok=True)
+    if top and os.path.commonpath([os.path.realpath(folder), os.path.realpath(top)]) != os.path.realpath(top):
+        print(f"note: core.hooksPath points outside this repo, so these hooks apply to every repo that uses {folder}")
+    status = 0
+    for name, args in HOOKS.items():
+        path = os.path.join(folder, name)
+        if os.path.lexists(path) and not is_ours(path):
+            print(f"skip {path}: a {name} hook already exists. Add this line to it:\n  {hook_line(args)}")
+            status = 1
+            continue
+        body = f"#!/bin/sh\n{MARK}\n{hook_line(args)}\n"
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o755)
+        with os.fdopen(fd, "w") as f:
+            f.write(body)
+        os.replace(tmp, path)
+        print(f"installed {path}")
+    return status
+
+
+def uninstall(folder):
+    for name in HOOKS:
+        path = os.path.join(folder, name)
+        if is_ours(path):
+            os.remove(path)
+            print(f"removed {path}")
+    return 0
+
+
+def main(argv):
+    if any(a in ("-h", "--help") for a in argv):
+        print(__doc__.strip())
+        return 0
+    unknown = [a for a in argv if a != "--uninstall"]
+    if unknown:
+        print(f"install-git-hooks: unknown argument {unknown[0]}", file=sys.stderr)
+        return 2
+    folder = hooks_dir()
+    if "--uninstall" in argv:
+        return uninstall(folder)
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    return install(folder, top)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

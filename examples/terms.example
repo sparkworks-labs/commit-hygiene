@@ -1,0 +1,8 @@
+# Company terms for the commit-hygiene `company` rule.
+# Copy this file outside any repo, e.g. ~/.config/commit-hygiene/terms, and replace the placeholders.
+# One term per line, matched as a whole word, case-insensitive. Lines starting with # are comments.
+acme
+acme-corp
+internal.acme.example
+PROJ
+jane.doe
