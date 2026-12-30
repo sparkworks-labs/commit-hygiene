@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
 .env
-# A terms file kept inside a checkout must never be committed.
+# A terms or push-allow file kept inside a checkout must never be committed.
 terms
+push-allow

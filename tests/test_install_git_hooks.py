@@ -56,6 +56,35 @@ class InstallTest(TempRepo):
         self.run_bin("install-git-hooks", "--uninstall")
         self.assertEqual(self.read("pre-commit"), mine)
 
+    def test_lines_added_to_our_hook_are_kept(self):
+        self.run_bin("install-git-hooks")
+        with open(self.hook("pre-commit"), "a") as f:
+            f.write("npm test\n")
+        edited = self.read("pre-commit")
+        r = self.run_bin("install-git-hooks")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(self.read("pre-commit"), edited)
+        r = self.run_bin("install-git-hooks", "--uninstall")
+        self.assertIn("Remove this line", r.stdout)
+        self.assertEqual(self.read("pre-commit"), edited)
+        self.assertFalse(os.path.exists(self.hook("commit-msg")))
+
+    def test_hooks_from_an_old_clone_path_are_replaced(self):
+        self.run_bin("install-git-hooks")
+        text = self.read("pre-commit")
+        with open(self.hook("pre-commit"), "w") as f:
+            f.write(text.replace("commit-hygiene --staged", "old/commit-hygiene --staged"))
+        self.run_bin("install-git-hooks")
+        self.assertEqual(self.read("pre-commit"), text)
+
+    def test_no_shared_folder_note_in_a_linked_worktree(self):
+        self.git("commit", "-q", "--allow-empty", "-m", "init")
+        tree = os.path.join(self.tmp, "tree")
+        self.git("worktree", "add", "-q", tree)
+        r = self.run_bin("install-git-hooks", cwd=tree)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("note:", r.stdout)
+
     def test_honours_core_hooks_path(self):
         self.git("config", "core.hooksPath", "githooks")
         r = self.run_bin("install-git-hooks")

@@ -70,11 +70,16 @@ class GitError(Exception):
     pass
 
 
+def decode(data):
+    # Bytes that are not UTF-8 survive, so files in other encodings are still scanned.
+    return data.decode("utf-8", "surrogateescape")
+
+
 def git(*args, cwd=None):
-    r = subprocess.run(["git", *args], capture_output=True, text=True, cwd=cwd)
+    r = subprocess.run(["git", *args], capture_output=True, cwd=cwd)
     if r.returncode != 0:
-        raise GitError(r.stderr.strip() or f"git {args[0]} failed")
-    return r.stdout
+        raise GitError(decode(r.stderr).strip() or f"git {args[0]} failed")
+    return decode(r.stdout)
 
 
 def repo_root():
@@ -82,12 +87,15 @@ def repo_root():
 
 
 def staged_lines(root):
-    """(path, line_no, text) for each added line in the index, and the set of added or renamed paths."""
+    """(path, line_no, text) for each added line in the index, and the set of paths that are not deleted."""
     out = git("-c", "core.quotePath=false", "diff", "--cached", "-U0", "--no-color", "--no-ext-diff",
-              "--src-prefix=a/", "--dst-prefix=b/", cwd=root)
-    lines, paths = [], set()
+              "--no-textconv", "--submodule=short", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/",
+              cwd=root)
+    # Renames and binary files have no "+++" line, so the paths come from their own list.
+    names = git("diff", "--cached", "--name-only", "-z", "--diff-filter=d", cwd=root).split("\0")
+    lines = []
     path, new_no, old_left, new_left = None, 0, 0, 0
-    for line in out.splitlines():
+    for line in out.split("\n"):
         if old_left > 0 or new_left > 0:
             if line.startswith("+"):
                 new_no += 1
@@ -102,19 +110,17 @@ def staged_lines(root):
                 new_left -= 1
             continue
         if line.startswith("+++ "):
-            name = line[4:]
+            name = line[4:].rstrip("\t")  # git adds a tab after a name with spaces
             if name.startswith('"') and name.endswith('"'):
                 name = name[1:-1]
             path = name[2:] if name.startswith("b/") else None
-            if path:
-                paths.add(path)
             continue
         m = re.match(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
         if m:
             old_left = int(m.group(1)) if m.group(1) is not None else 1
             new_no = int(m.group(2)) - 1
             new_left = int(m.group(3)) if m.group(3) is not None else 1
-    return lines, paths
+    return lines, set(filter(None, names))
 
 
 def tree_lines(root):
@@ -123,15 +129,20 @@ def tree_lines(root):
     lines, paths = [], set()
     for name in sorted(set(filter(None, names))):
         full = os.path.join(root, name)
-        if not os.path.isfile(full) or os.path.islink(full):
+        link = os.path.islink(full)
+        if not link and not os.path.isfile(full):
             continue
         paths.add(name)
         try:
-            with open(full, encoding="utf-8") as f:
-                text = f.read()
-        except (UnicodeDecodeError, OSError):
+            if link:  # git stores the target path as the content
+                data = os.fsencode(os.readlink(full))
+            else:
+                with open(full, "rb") as f:
+                    data = f.read()
+        except OSError:
             continue
-        lines.extend((name, i, t) for i, t in enumerate(text.splitlines(), 1))
+        if b"\0" not in data:
+            lines.extend((name, i, t) for i, t in enumerate(decode(data).split("\n"), 1))
     return lines, paths
 
 
@@ -140,7 +151,7 @@ def message_lines(path):
     with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read()
     out = []
-    for i, line in enumerate(text.splitlines(), 1):
+    for i, line in enumerate(text.split("\n"), 1):
         if re.match(r"^# -+ >8 -+$", line):
             break
         if not line.startswith("#"):
@@ -226,6 +237,7 @@ def parse_args(argv):
 
 
 def main(argv):
+    sys.stdout.reconfigure(errors="backslashreplace")
     try:
         opts = parse_args(argv)
     except SystemExit as e:
@@ -288,7 +300,8 @@ def main(argv):
                 continue
             if rx.search(text) and not allowed(rules, label, path):
                 warns += 1
-                print(f"WARN  {label}: {path}:{line_no}: {text.strip()[:100]}")
+                shown = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "?", text.strip()[:100])
+                print(f"WARN  {label}: {path}:{line_no}: {shown}")
     if not opts["quiet"] or errs:
         print(f"commit-hygiene: {errs} error(s), {warns} warning(s)")
     return 1 if errs else 0

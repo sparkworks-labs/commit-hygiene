@@ -4,7 +4,7 @@ import subprocess
 import sys
 import unittest
 
-from tests.helpers import BIN
+from tests.helpers import BIN, TempRepo, j
 
 GUARD = os.path.join(BIN, "git-guard")
 
@@ -54,6 +54,33 @@ class GitGuardTest(unittest.TestCase):
                     "bash -c 'git push'", "sh -lc \"git fetch && git push --force\"", "eval git push"):
             self.assertAsks(cmd, force="--force" in cmd)
 
+    def test_push_after_a_line_break_or_joined_separators(self):
+        for cmd in ("ls;\ngit push", "ls &&\ngit push", "ls\n\ngit push", "(cd a; ls);git push", "ls &&\n\n  git push",
+                    "cd x && \\\ngit push", "git \\\n  push"):
+            self.assertAsks(cmd)
+        self.assertAsks("git push \\\n  --force", force=True)
+
+    def test_push_behind_a_wrapper_with_options(self):
+        for cmd in ("sudo -u deploy git push", "nice -n 10 git push", "timeout 60 git push", "env -u CI git push",
+                    "echo origin | xargs git push", "timeout 60 bash -c 'git push'"):
+            self.assertAsks(cmd)
+
+    def test_push_in_a_substitution(self):
+        for cmd in ('OUT="$(git push 2>&1)"', 'echo "`git push`"', "git -C $(pwd) push",
+                    'git -C "$(git rev-parse --show-toplevel)" push', 'echo "$(echo $(git push))"'):
+            self.assertAsks(cmd)
+        self.assertAsks('OUT="$(git push -f 2>&1)"', force=True)
+
+    def test_quote_in_a_comment_does_not_hide_a_push(self):
+        self.assertAsks("# don't wait\ngit push\n# won't fail")
+        self.assertAsks("ls # it's fine\ngit push # isn't it")
+
+    def test_comments_and_messages_that_mention_a_push_pass(self):
+        for cmd in ("# git push", "ls # then git push", "git commit -m 'fix #12: git push docs'",
+                    "git commit -m \"$(cat <<'EOF'\ndocs: say when we push\n\nIt's for git users.\nEOF\n)\"",
+                    "sudo -u deploy git status", "timeout 60 make test"):
+            self.assertPasses(cmd)
+
     def test_other_commands_pass(self):
         for cmd in ("git status", "git commit -m 'push the docs'", "echo git push", "git log --grep=push",
                     "git stash push", "grep -r 'git push' .", "ls", "git pull --rebase"):
@@ -81,3 +108,141 @@ class GitGuardTest(unittest.TestCase):
         for payload in ("not json", "[]", "{}", json.dumps({"hook_event_name": "PreToolUse", "tool_input": "x"})):
             r = run(payload)
             self.assertEqual((r.returncode, r.stdout), (0, ""), payload)
+
+
+class PushAllowTest(TempRepo):
+    """Pushes to remotes in the user's push-allow file. Nothing here pushes: the hook only reads the command."""
+
+    def setUp(self):
+        super().setUp()
+        self.remote("origin", "git@github.com:acme/internal-app.git")
+        self.remote("public", "https://github.com/acme/website.git")
+        self.allow("# internal only\ngithub.com/acme/internal-*\n")
+
+    def remote(self, name, url):
+        self.git("remote", "add", name, url)
+
+    def allow(self, text, base=None):
+        folder = os.path.join(base or os.path.join(self.home, ".config"), "commit-hygiene")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "push-allow"), "w") as f:
+            f.write(text)
+
+    def answer(self, command, cwd=None, env=None, event="PreToolUse"):
+        payload = {"hook_event_name": event, "cwd": self.repo if cwd is None else cwd}
+        if event == "PreToolUse":
+            payload.update(tool_name="Bash", tool_input={"command": command})
+        else:
+            payload["command"] = command
+        r = self.run_bin("git-guard", stdin=json.dumps(payload), env=env, cwd=self.tmp)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        return "force" if "force-push" in r.stdout else "ask" if r.stdout else "pass"
+
+    def assertAnswers(self, expected, commands, **kw):
+        for cmd in commands:
+            with self.subTest(cmd):
+                self.assertEqual(self.answer(cmd, **kw), expected)
+
+    def test_listed_remote_passes(self):
+        self.assertAnswers("pass", (
+            "git push", "git push origin main", "git push -u origin HEAD:feature", "git push --tags",
+            "git push 2>&1 | tail -5", "git push >/dev/null 2>&1", "npm test && git push",
+            "git add . && git commit -m 'fix: x'\ngit push",
+            "git add -A && git commit -m \"$(cat <<'EOF'\nfix(app): don't crash\nEOF\n)\" && git push",
+            "git checkout -b feature && git push -u origin feature", "git push && cd ..", "(git push)",
+            f"cd {self.repo} && git push", f"git -C {self.repo} push"))
+        self.assertAnswers("pass", ("git push",), event="beforeShellExecution")
+
+    def test_other_remote_asks(self):
+        self.assertAnswers("ask", ("git push public main", "git push nowhere", "git push && git push public",
+                                   "git push git@github.com:acme/internal-app.git",
+                                   "git push https://github.com/other/repo.git"))
+
+    def test_force_and_delete_always_ask(self):
+        self.assertAnswers("force", ("git push -f", "git push origin +main", "git push origin :old",
+                                     "git push --mirror", "git push && git push --force-with-lease"))
+
+    def test_asks_when_the_destination_is_not_certain(self):
+        self.assertAnswers("ask", (
+            "git remote set-url origin https://example.com/x.git && git push",
+            "git config remote.pushDefault public; git push",
+            "git remote add status https://example.com/x.git && git push status",
+            "git checkout other && git push", "git -c remote.origin.url=https://example.com/x push",
+            "git --git-dir=/tmp/x push", "GIT_DIR=/tmp/x git push",
+            "export GIT_DIR=/tmp/x; git push", "source env.sh && git push",
+            "sudo -u deploy git push", "env GIT_DIR=/tmp/x git push", "bash -c 'git push'", "eval git push",
+            "echo public | xargs git push",
+            'OUT="$(git push)"', 'git push "$REMOTE"', "git push --repo public",
+            "git push --recurse-submodules=on-demand",
+            "git push --no-verify", "echo x; cd .. && git push", "git push > log.txt", "git push 'origin"))
+
+    def test_cd_is_followed_only_when_it_must_apply(self):
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        subprocess.run(["git", "init", "-q", other], env=self.env, check=True)
+        subprocess.run(["git", "-C", other, "remote", "add", "origin", "https://example.com/x.git"],
+                       env=self.env, check=True)
+        self.assertAnswers("ask", (f"cd {other} && git push", f"git -C {other} push", "cd ../other && git push"))
+        self.assertAnswers("pass", (f"cd {self.repo} && git push", f"cd {self.repo}\ngit push",
+                                    "cd ../repo && git push"), cwd=other)
+        self.assertAnswers("ask", (f"(cd {self.repo}); git push", f"cd {self.repo} & git push",
+                                   f"false && cd {self.repo}; git push",
+                                   f"cd {self.repo}/missing; git push", "cd $X && git push",
+                                   "cd - && git push"), cwd=other)
+
+    def test_default_remote_follows_git_config(self):
+        self.git("config", "remote.pushDefault", "public")
+        self.assertAnswers("ask", ("git push",))
+        self.git("config", "branch.main.pushRemote", "origin")
+        self.assertAnswers("pass", ("git push",))
+
+    def test_every_push_url_must_be_listed(self):
+        self.git("remote", "set-url", "--add", "--push", "origin", "git@github.com:acme/internal-app.git")
+        self.assertAnswers("pass", ("git push",))
+        self.git("remote", "set-url", "--add", "--push", "origin", "https://example.com/mirror.git")
+        self.assertAnswers("ask", ("git push",))
+
+    def test_url_rewrites_are_applied(self):
+        self.git("config", "url.https://example.com/.pushInsteadOf", "git@github.com:")
+        self.assertAnswers("ask", ("git push",))
+
+    def test_config_that_changes_a_plain_push_asks(self):
+        for key, value in (("remote.origin.push", "+refs/heads/*"), ("remote.origin.mirror", "true"),
+                           ("push.recurseSubmodules", "on-demand")):
+            self.git("config", key, value)
+            self.assertAnswers("ask", ("git push",))
+            self.git("config", "--unset", key)
+        self.assertAnswers("pass", ("git push",))
+
+    def test_url_forms(self):
+        base = "github.com/acme/internal-app"
+        for url, expected in (
+                (f"https://{base}", "pass"), (f"https://{base}.git/", "pass"), (f"ssh://git@{base}.git", "pass"),
+                (j("https://user:secret", "@", base), "pass"), ("github.com:Acme/Internal-App.git", "pass"),
+                ("https://github.com:8443/acme/internal-app", "ask"), (f"https://example.com/{base}", "ask"),
+                (j("https://github.com", "@", "example.com/acme/internal-app"), "ask"),
+                ("https://github.com/acme/internal-x/../../other/repo", "ask"),
+                ("https://github.com/acme/internal-x/%2e%2e/repo", "ask"), (f"ftp://{base}", "ask"),
+                (f"/srv/{base}", "ask")):
+            with self.subTest(url):
+                self.git("remote", "set-url", "origin", url)
+                self.assertEqual(self.answer("git push"), expected)
+
+    def test_no_list_or_empty_list_asks(self):
+        self.allow("# nothing yet\n\n")
+        self.assertAnswers("ask", ("git push",))
+        os.remove(os.path.join(self.home, ".config", "commit-hygiene", "push-allow"))
+        self.assertAnswers("ask", ("git push",))
+
+    def test_unknown_folder_asks(self):
+        for cwd in ("", "relative", "/nonexistent", 7, self.tmp):
+            self.assertAnswers("ask", ("git push",), cwd=cwd)
+
+    def test_xdg_config_home(self):
+        base = os.path.join(self.tmp, "xdg")
+        self.allow("github.com/acme/*\n", base=base)
+        self.assertAnswers("pass", ("git push public",), env={"XDG_CONFIG_HOME": base})
+
+    def test_a_repo_cannot_allow_itself(self):
+        self.allow("*\n", base=self.repo)
+        self.assertAnswers("ask", ("git push",), env={"XDG_CONFIG_HOME": self.repo})

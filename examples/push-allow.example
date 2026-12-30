@@ -1,0 +1,5 @@
+# Remotes an agent can push to without git-guard asking first.
+# Copy this file to ~/.config/commit-hygiene/push-allow and replace the placeholders.
+# One pattern per line, matched against host/path of the push URL. * matches anything, also /.
+github.com/acme/internal-*
+gitlab.acme.example/tools/*

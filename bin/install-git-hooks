@@ -5,7 +5,7 @@
   install-git-hooks --uninstall  remove the hooks this script installed
 
 Writes to the folder git uses for hooks (honours core.hooksPath). An existing hook that this script did not write
-is left alone; the line to add to it is printed instead.
+or that you have added lines to, is left alone; the line to add or remove is printed instead.
 """
 import os
 import shlex
@@ -31,22 +31,34 @@ def hook_line(args):
     return f"{shlex.quote(SCANNER)} {args} || exit $?"
 
 
-def is_ours(path):
+def read(path):
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            return MARK in f.read()
+            return f.read()
     except OSError:
-        return False
+        return ""
+
+
+def is_ours(text, args):
+    """True when the hook holds only what install() writes, for this or an earlier scanner path."""
+    lines = text.splitlines()
+    return len(lines) == 3 and lines[1] == MARK and lines[2].endswith(f" {args} || exit $?")
 
 
 def install(folder, top):
     os.makedirs(folder, exist_ok=True)
-    if top and os.path.commonpath([os.path.realpath(folder), os.path.realpath(top)]) != os.path.realpath(top):
+    shared = subprocess.run(["git", "config", "core.hooksPath"], capture_output=True).returncode == 0
+    folder_real, top_real = os.path.realpath(folder), os.path.realpath(top)
+    if shared and top and os.path.commonpath([folder_real, top_real]) != top_real:
         print(f"note: core.hooksPath points outside this repo, so these hooks apply to every repo that uses {folder}")
     status = 0
     for name, args in HOOKS.items():
         path = os.path.join(folder, name)
-        if os.path.lexists(path) and not is_ours(path):
+        text = read(path)
+        if hook_line(args) in text.splitlines() and not is_ours(text, args):
+            print(f"kept {path}: it already runs commit-hygiene, along with lines of your own")
+            continue
+        if os.path.lexists(path) and not is_ours(text, args):
             print(f"skip {path}: a {name} hook already exists. Add this line to it:\n  {hook_line(args)}")
             status = 1
             continue
@@ -61,11 +73,14 @@ def install(folder, top):
 
 
 def uninstall(folder):
-    for name in HOOKS:
+    for name, args in HOOKS.items():
         path = os.path.join(folder, name)
-        if is_ours(path):
+        text = read(path)
+        if is_ours(text, args):
             os.remove(path)
             print(f"removed {path}")
+        elif MARK in text or hook_line(args) in text:
+            print(f"kept {path}: it has lines of your own. Remove this line from it:\n  {hook_line(args)}")
     return 0
 
 
