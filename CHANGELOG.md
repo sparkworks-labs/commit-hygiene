@@ -9,7 +9,8 @@ addresses, tokens and private keys, debug logs, AI tool attribution, and company
 machine. Findings that may hold a secret print the file and line number, never the text.
 
 **`git-guard`** is a hook for Claude Code and Cursor. When the agent runs a `git push`, you are asked first.
-Force-pushes and pushes that delete remote refs get a separate warning.
+Force-pushes and pushes that delete remote refs get a separate warning. You can list repositories, such as internal
+ones, where a normal push needs no question.
 
 **`install-git-hooks`** adds the checks to a repository as `pre-commit` and `commit-msg` hooks, and removes them again.
 Hooks you wrote, or added lines to, are left alone.

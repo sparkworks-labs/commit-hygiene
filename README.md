@@ -5,7 +5,8 @@ Two small tools for keeping a repository clean when you, or a coding agent worki
 - `bin/commit-hygiene` scans staged changes, a commit message or a whole tree for home folder paths, personal email
   addresses, tokens and private keys, debug logs, AI tool attribution and company terms you list in a local file.
 - `bin/git-guard` is a hook for Claude Code and Cursor. When the agent runs a shell command that pushes, the tool
-  stops and asks you first. Force-pushes and pushes that delete remote refs get a separate warning.
+  stops and asks you first. Force-pushes and pushes that delete remote refs get a separate warning. You can list
+  repositories where a normal push needs no question.
 
 Needs Python 3.8 or later and git, on macOS or Linux. Standard library only, no network access. Windows is untested.
 
@@ -157,6 +158,34 @@ also looks inside `$(...)`, `sh -c`, `bash -c` and `eval`. A push with `-f`, `--
 `--force-if-includes`, `--mirror`, `--delete`, `-d`, `--prune`, a `+refspec` or a `:refspec` gets the force-push
 warning. If the command has unbalanced quotes and contains `git` and `push`, it asks anyway.
 
+### Repositories an agent can push to without asking
+
+By default `git-guard` asks before every push. To let an agent push to some repositories, such as internal ones, list
+their remotes in a file on your machine:
+
+```sh
+mkdir -p ~/.config/commit-hygiene
+cp ~/tools/commit-hygiene/examples/push-allow.example ~/.config/commit-hygiene/push-allow
+```
+
+Then open the copy and replace the placeholders. Each line is a pattern for the host and path of the push URL, without
+`https://`, `git@` or `.git`. HTTPS and SSH URLs are both matched. `*` matches anything, also `/`, and capital letters
+do not matter. Include the port if the URL has one.
+
+```
+github.com/acme/internal-*
+gitlab.acme.example/tools/*
+```
+
+For a listed remote `git-guard` stays silent, and the permission settings of Claude Code or Cursor decide as usual.
+
+- Force-pushes and pushes that delete remote refs always ask.
+- `git-guard` looks up where the push goes in the repository's git config, so a push from a listed repository to another
+  remote still asks. If a remote has several push URLs, all of them must be listed.
+- When it is not sure, it asks. That includes a push to a URL instead of a named remote, a push with `--no-verify`, and
+  a push that follows `git remote`, `git config`, `sudo` or a variable assignment in the same command.
+- The list is ignored when it lies inside the repository being pushed, so a repository cannot allow itself.
+
 ## Configuration
 
 ### `.commit-hygiene`
@@ -201,7 +230,7 @@ The rule is opt-in per repository so that work repositories, which are full of t
 | Variable | Used by | Meaning |
 |---|---|---|
 | `COMMIT_HYGIENE_TERMS` | `commit-hygiene` | Path to the company terms file. |
-| `XDG_CONFIG_HOME` | `commit-hygiene` | Base folder for the default terms file location. |
+| `XDG_CONFIG_HOME` | both | Base folder for the default terms file and for `push-allow`. Default `~/.config`. |
 
 ## Limitations
 
@@ -219,6 +248,8 @@ The rule is opt-in per repository so that work repositories, which are full of t
 - `git-guard` reads the command text the agent sends to its shell tool. It does not see pushes made by scripts,
   Makefiles, git aliases, shell aliases or functions, or other programs that push for you (for example a CLI that
   creates a pull request and pushes the branch). It is a prompt to slow down, not a sandbox.
+- `git-guard` checks the push-allow list before the command runs. A script earlier in the same command could still
+  change the remote. The list is a convenience for repositories you trust, not a security boundary.
 - `git-guard` fails open: if the hook input is not the JSON it expects, it allows the command and prints nothing,
   so a format change in Claude Code or Cursor never blocks your shell.
 - The hook payload and response formats belong to Claude Code and Cursor and may change. `git-guard` handles the
