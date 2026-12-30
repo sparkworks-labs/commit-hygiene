@@ -152,11 +152,11 @@ that holds your clone.
 
 ### What git-guard treats as a push
 
-It splits the command on `;`, `&&`, `||`, pipes, newlines, subshells and backticks, ignores comments, skips variable
-assignments and wrappers such as `env`, `sudo`, `timeout` and `xargs`, and looks for `git [global options] push`. It
-also looks inside `$(...)`, `sh -c`, `bash -c` and `eval`. A push with `-f`, `--force`, `--force-with-lease`,
-`--force-if-includes`, `--mirror`, `--delete`, `-d`, `--prune`, a `+refspec` or a `:refspec` gets the force-push
-warning. If the command has unbalanced quotes and contains `git` and `push`, it asks anyway.
+It splits the command on `;`, `&&`, `||`, pipes, newlines, subshells and backticks, ignores comments and heredoc text,
+skips variable assignments and wrappers such as `env`, `sudo`, `timeout` and `xargs`, and looks for `git [global
+options] push`. It also looks inside `$(...)`, `sh -c`, `bash -c` and `eval`. A push with `-f`, `--force`,
+`--force-with-lease`, `--force-if-includes`, `--mirror`, `--delete`, `-d`, `--prune`, a `+refspec` or a `:refspec`
+gets the force-push warning. If the command has unbalanced quotes and contains `git` and `push`, it asks anyway.
 
 ### Repositories an agent can push to without asking
 
@@ -249,7 +249,8 @@ The rule is opt-in per repository so that work repositories, which are full of t
   Makefiles, git aliases, shell aliases or functions, or other programs that push for you (for example a CLI that
   creates a pull request and pushes the branch). It is a prompt to slow down, not a sandbox.
 - `git-guard` checks the push-allow list before the command runs. A script earlier in the same command could still
-  change the remote. The list is a convenience for repositories you trust, not a security boundary.
+  change the remote. An agent that can write to your home folder could also edit the list. It is a
+  convenience for repositories you trust, not a security boundary.
 - `git-guard` fails open: if the hook input is not the JSON it expects, it allows the command and prints nothing,
   so a format change in Claude Code or Cursor never blocks your shell.
 - The hook payload and response formats belong to Claude Code and Cursor and may change. `git-guard` handles the

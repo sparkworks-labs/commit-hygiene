@@ -39,13 +39,13 @@ ERRORS = [
         r"|\U0001F916 generated"
         r"|noreply@anthropic\.com", re.I)),
     ("token", re.compile(
-        r"\bgh[pousr]_[A-Za-z0-9]{30,}"            # GitHub
-        r"|\bgithub_pat_[A-Za-z0-9_]{40,}"
-        r"|\bglpat-[A-Za-z0-9_-]{20,}"             # GitLab
-        r"|\bATATT3[A-Za-z0-9_=-]{30,}"            # Atlassian
-        r"|\bsk-ant-[A-Za-z0-9_-]{20,}"            # Anthropic
+        r"gh[pousr]_[A-Za-z0-9]{30,}"              # GitHub. No \b: a token can follow an escaped \n.
+        r"|github_pat_[A-Za-z0-9_]{40,}"
+        r"|glpat-[A-Za-z0-9_-]{20,}"               # GitLab
+        r"|ATATT3[A-Za-z0-9_=-]{30,}"              # Atlassian
+        r"|sk-ant-[A-Za-z0-9_-]{20,}"              # Anthropic
         r"|\bsk-(proj-)?[A-Za-z0-9_-]{32,}"        # OpenAI
-        r"|\bxox[abposr]-[A-Za-z0-9-]{10,}"        # Slack
+        r"|xox[abposr]-[A-Za-z0-9-]{10,}"          # Slack
         r"|\b(AKIA|ASIA)[0-9A-Z]{16}\b"            # AWS access key id
         r"|\bAIza[0-9A-Za-z_-]{35}"                # Google API key
         r"|\b[rs]k_live_[0-9A-Za-z]{20,}"          # Stripe live key
@@ -86,13 +86,13 @@ def repo_root():
     return git("rev-parse", "--show-toplevel").strip()
 
 
-def staged_lines(root):
-    """(path, line_no, text) for each added line in the index, and the set of paths that are not deleted."""
-    out = git("-c", "core.quotePath=false", "diff", "--cached", "-U0", "--no-color", "--no-ext-diff",
+def added_lines(root, *what):
+    """(path, line_no, text) for each line added in `git diff <what>`, and the set of paths that are not deleted."""
+    out = git("-c", "core.quotePath=false", "diff", *what, "-U0", "--no-color", "--no-ext-diff",
               "--no-textconv", "--submodule=short", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/",
               cwd=root)
     # Renames and binary files have no "+++" line, so the paths come from their own list.
-    names = git("diff", "--cached", "--name-only", "-z", "--diff-filter=d", cwd=root).split("\0")
+    names = git("diff", *what, "--name-only", "-z", "--diff-filter=d", cwd=root).split("\0")
     lines = []
     path, new_no, old_left, new_left = None, 0, 0, 0
     for line in out.split("\n"):
@@ -159,10 +159,10 @@ def message_lines(path):
     return out
 
 
-def read_config(root):
-    """(allow rules as (label, glob), enabled rule names) from .commit-hygiene at the repo root."""
+def read_config(root, name=CONFIG):
+    """(allow rules as (label, glob), enabled rule names) from the config file at the repo root."""
     rules, enabled = [], set()
-    f = os.path.join(root, CONFIG) if root else None
+    f = os.path.join(root, name) if root else None
     if not f or not os.path.isfile(f):
         return rules, enabled
     with open(f, encoding="utf-8") as fh:
@@ -254,7 +254,7 @@ def main(argv):
             lines, paths = message_lines(opts["message"]), set()
         else:
             root = repo_root()
-            lines, paths = staged_lines(root) if opts["mode"] == "staged" else tree_lines(root)
+            lines, paths = added_lines(root, "--cached") if opts["mode"] == "staged" else tree_lines(root)
     except (GitError, OSError) as e:
         print(f"commit-hygiene: {e}", file=sys.stderr)
         return 2
