@@ -64,6 +64,7 @@ class StagedTest(TempRepo):
             j("sk-", "proj-", "e" * 40),
             j("np", "m_", "f" * 36),
             j("-----BEGIN ", "RSA PRIVATE KEY-----"),
+            j("x = '\\n", "gh", "p_", "a" * 36, "'"),
         ]
         self.stage("a.txt", "\n".join(tokens) + "\n")
         r = self.scan()

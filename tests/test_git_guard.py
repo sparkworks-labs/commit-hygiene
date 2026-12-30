@@ -75,6 +75,18 @@ class GitGuardTest(unittest.TestCase):
         self.assertAsks("# don't wait\ngit push\n# won't fail")
         self.assertAsks("ls # it's fine\ngit push # isn't it")
 
+    def test_heredoc_text_is_not_a_command(self):
+        for cmd in ("cat > notes.md <<'EOF'\ngit push\nIt's done.\nEOF", "cat > deploy.sh <<EOF\ngit push --force\nEOF",
+                    "python3 - <<'PY'\nx = 'git push'\nPY\ngit status",
+                    "git commit -m \"$(cat <<'EOF'\nfix: x\n\ngit push now asks, don't worry\nEOF\n)\""):
+            self.assertPasses(cmd)
+
+    def test_push_run_by_or_after_a_heredoc_asks(self):
+        for cmd in ("bash <<'EOF'\ngit push\nEOF", "ssh host <<EOF\ngit push\nEOF", "cat <<EOF\n$(git push)\nEOF",
+                    "cat > a <<'EOF'\nit's\nEOF\ngit push", "cat > a <<EOF && git push\ntext\nEOF",
+                    "cat <<<EOF\ngit push\nEOF"):
+            self.assertAsks(cmd)
+
     def test_comments_and_messages_that_mention_a_push_pass(self):
         for cmd in ("# git push", "ls # then git push", "git commit -m 'fix #12: git push docs'",
                     "git commit -m \"$(cat <<'EOF'\ndocs: say when we push\n\nIt's for git users.\nEOF\n)\"",
