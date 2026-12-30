@@ -99,6 +99,16 @@ class StagedTest(TempRepo):
         self.assertIn("WARN  debug log: app.js:1", r.stdout)
         self.assertIn("WARN  AI/tool mention: app.js:2", r.stdout)
 
+    def test_control_characters_not_printed_in_warnings(self):
+        self.stage("app.js", "console.log('x')\x1b[2K\ry\n")
+        r = self.scan()
+        self.assertIn("console.log('x')?[2K?y", r.stdout)
+
+    def test_ai_named_co_author_can_be_allowed_by_config(self):
+        self.write(".commit-hygiene", "AI attribution: commit message\n")
+        p = self.write("msg", j("fix: thing\n\nCo-Authored", "-By: Devin Doe <devin@example.com>\n"))
+        self.assertEqual(self.scan("--message", p).returncode, 0)
+
     def test_quiet_prints_errors_only(self):
         self.stage("app.js", "  console.log('x')\n")
         r = self.scan("--quiet")
@@ -137,6 +147,39 @@ class StagedTest(TempRepo):
         self.git("config", "diff.noprefix", "true")
         self.stage("a.txt", f"{HOME_PATH}\n")
         self.assertError(self.scan(), "home path", "a.txt:1")
+
+    def test_text_that_is_not_utf8_is_scanned(self):
+        with open(os.path.join(self.repo, "latin1.txt"), "wb") as f:
+            f.write(b"caf\xe9 " + HOME_PATH.encode() + b"\n")
+        self.git("add", "latin1.txt")
+        for mode in ("--staged", "--all"):
+            self.assertError(self.scan(mode), "home path", "latin1.txt:1")
+
+    def test_binary_files_skipped(self):
+        with open(os.path.join(self.repo, "blob.bin"), "wb") as f:
+            f.write(b"\0" + HOME_PATH.encode() + b"\n")
+        self.git("add", "blob.bin")
+        for mode in ("--staged", "--all"):
+            self.assertEqual(self.scan(mode).returncode, 0)
+
+    def test_control_characters_do_not_hide_text_or_shift_line_numbers(self):
+        self.stage("a.txt", f"a\f{HOME_PATH}\nb\r{HOME_PATH}\nc\u2028{HOME_PATH}\n")
+        for mode in ("--staged", "--all"):
+            r = self.scan(mode)
+            for n in (1, 2, 3):
+                self.assertError(r, "home path", f"a.txt:{n}")
+
+    def test_file_name_with_spaces(self):
+        self.write(".commit-hygiene", "home path: my notes.txt\n")
+        self.stage("my notes.txt", f"{HOME_PATH}\n")
+        r = self.scan()
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_symlink_target(self):
+        os.symlink(HOME_PATH, os.path.join(self.repo, "link"))
+        self.git("add", "link")
+        for mode in ("--staged", "--all"):
+            self.assertError(self.scan(mode), "home path", "link:1")
 
     def test_lock_files_skipped(self):
         self.stage("yarn.lock", f"{HOME_PATH}\n")
@@ -204,6 +247,14 @@ class CompanyTermsTest(TempRepo):
         r = self.run_bin("commit-hygiene", "--terms", self.terms("acme\n"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("ERROR company: acme/readme.txt (file path)", r.stdout)
+
+
+    def test_renamed_file_path(self):
+        self.stage("a.txt", "hello\n")
+        self.git("commit", "-q", "--no-verify", "-m", "init")
+        self.git("mv", "a.txt", "acme.txt")
+        r = self.run_bin("commit-hygiene", "--terms", self.terms("acme\n"))
+        self.assertIn("ERROR company: acme.txt (file path)", r.stdout)
 
 
 class AllModeTest(TempRepo):

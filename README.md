@@ -7,7 +7,33 @@ Two small tools for keeping a repository clean when you, or a coding agent worki
 - `bin/git-guard` is a hook for Claude Code and Cursor. When the agent runs a shell command that pushes, the tool
   stops and asks you first. Force-pushes and pushes that delete remote refs get a separate warning.
 
-Python 3.8 or later and git. Standard library only, nothing to install.
+Needs Python 3.8 or later and git, on macOS or Linux. Standard library only, no network access. Windows is untested.
+
+## Install
+
+Clone it somewhere stable. The hooks point at that folder by absolute path, so moving it later breaks them.
+
+```sh
+git clone https://github.com/sparkworks-labs/commit-hygiene.git ~/tools/commit-hygiene
+```
+
+Then check any repository you have:
+
+```sh
+cd /path/to/your/repo
+~/tools/commit-hygiene/bin/commit-hygiene --all
+```
+
+To type `commit-hygiene` without the path, as the examples under [Usage](#usage) do, add this line to your shell
+profile (`~/.zshrc` or `~/.bashrc`) and open a new terminal:
+
+```sh
+export PATH="$HOME/tools/commit-hygiene/bin:$PATH"
+```
+
+If you cloned to another folder, use that path here and in the hook examples below. To uninstall, run
+`install-git-hooks --uninstall` in each repository that has the hooks, remove `git-guard` from your Claude Code or
+Cursor settings, and delete the folder.
 
 ## Checks
 
@@ -51,36 +77,29 @@ Use `--all` before you make a repository public.
 
 `git-guard` always exits 0. It answers through the JSON it prints, and prints nothing when the command is allowed.
 
-## Install
-
-Clone the repository somewhere stable. The hooks below point at that folder by absolute path, so moving it later
-breaks them. In the examples, replace `/path/to/commit-hygiene` with the folder you cloned into.
-
-```
-git clone <this repository> /path/to/commit-hygiene
-```
+## Hooks
 
 ### Git pre-commit and commit-msg hooks
 
 From inside the repository you want to protect:
 
-```
-/path/to/commit-hygiene/bin/install-git-hooks
+```sh
+~/tools/commit-hygiene/bin/install-git-hooks
 ```
 
 This writes a `pre-commit` hook that runs `commit-hygiene --staged` and a `commit-msg` hook that runs
 `commit-hygiene --message`. It uses the folder git uses for hooks, so `core.hooksPath` is honoured. If a hook of that
 name already exists and was not written by this script, it is left alone and the line to add is printed. Remove the
-hooks with `install-git-hooks --uninstall`; it only deletes hooks it wrote.
+hooks with `install-git-hooks --uninstall`; it only deletes hooks it wrote and that you have not added lines to.
 
 To add the checks to hooks you manage yourself, put these lines in them:
 
 ```sh
 # .git/hooks/pre-commit
-/path/to/commit-hygiene/bin/commit-hygiene --staged || exit $?
+"$HOME/tools/commit-hygiene/bin/commit-hygiene" --staged || exit $?
 
 # .git/hooks/commit-msg
-/path/to/commit-hygiene/bin/commit-hygiene --message "$1" || exit $?
+"$HOME/tools/commit-hygiene/bin/commit-hygiene" --message "$1" || exit $?
 ```
 
 `git commit --no-verify` skips both hooks.
@@ -97,7 +116,7 @@ Add `git-guard` as a `PreToolUse` hook on the Bash tool in `~/.claude/settings.j
       {
         "matcher": "Bash",
         "hooks": [
-          { "type": "command", "command": "/path/to/commit-hygiene/bin/git-guard", "timeout": 10 }
+          { "type": "command", "command": "$HOME/tools/commit-hygiene/bin/git-guard", "timeout": 10 }
         ]
       }
     ]
@@ -109,12 +128,13 @@ For a project setting where `commit-hygiene` is vendored into the project, use
 `"$CLAUDE_PROJECT_DIR"/tools/commit-hygiene/bin/git-guard` so the hook only ever runs the project's own copy.
 
 When the agent runs a push, `git-guard` answers `"permissionDecision": "ask"` with the reason, and Claude Code shows
-its approval prompt.
+its approval prompt. In a `claude -p` run nobody can answer the prompt, so expect the push to be refused.
 
 ### Cursor hook
 
 Add `git-guard` to `beforeShellExecution` in `~/.cursor/hooks.json` (all projects) or `.cursor/hooks.json` (one
-project). Merge this into the file; keep the hooks you already have.
+project). Merge this into the file; keep the hooks you already have. Replace `/path/to` with the full path of the folder
+that holds your clone.
 
 ```json
 {
@@ -131,11 +151,11 @@ project). Merge this into the file; keep the hooks you already have.
 
 ### What git-guard treats as a push
 
-It splits the command on `;`, `&&`, `||`, pipes, newlines, subshells and backticks, skips variable assignments and
-wrappers such as `env` and `sudo`, and looks for `git [global options] push`. It also looks inside `sh -c`,
-`bash -c` and `eval`. A push with `-f`, `--force`, `--force-with-lease`, `--force-if-includes`, `--mirror`,
-`--delete`, `-d`, `--prune`, a `+refspec` or a `:refspec` gets the force-push warning. If the command has unbalanced
-quotes and contains `git` and `push`, it asks anyway.
+It splits the command on `;`, `&&`, `||`, pipes, newlines, subshells and backticks, ignores comments, skips variable
+assignments and wrappers such as `env`, `sudo`, `timeout` and `xargs`, and looks for `git [global options] push`. It
+also looks inside `$(...)`, `sh -c`, `bash -c` and `eval`. A push with `-f`, `--force`, `--force-with-lease`,
+`--force-if-includes`, `--mirror`, `--delete`, `-d`, `--prune`, a `+refspec` or a `:refspec` gets the force-push
+warning. If the command has unbalanced quotes and contains `git` and `push`, it asks anyway.
 
 ## Configuration
 
@@ -160,7 +180,13 @@ To allow one line, put `commit-hygiene:allow` anywhere on it, usually in a comme
 The `company` rule catches names you never want in a repository: employer, client and product names, internal
 hosts, project keys, colleagues' handles. The list lives in a file on your machine, never in the repository.
 
-1. Copy `examples/terms.example` to `~/.config/commit-hygiene/terms` and replace the placeholders.
+1. Copy the example list, then open the copy and replace the placeholders:
+
+   ```sh
+   mkdir -p ~/.config/commit-hygiene
+   cp ~/tools/commit-hygiene/examples/terms.example ~/.config/commit-hygiene/terms
+   ```
+
 2. Turn the rule on per repository with `enable: company` in `.commit-hygiene`, or for one run with
    `--terms FILE`.
 
@@ -183,7 +209,10 @@ The rule is opt-in per repository so that work repositories, which are full of t
   encoded values, and anything split across lines. They are a last check before a commit, not a secret scanner.
 - `--staged` only sees lines added in the staged diff. A problem already committed is only found by `--all`, and
   not at all once it is only in history; rewriting history is outside this tool.
-- Binary files and files that are not UTF-8 are skipped.
+- Binary files are skipped. That includes UTF-16 text, which git also treats as binary.
+- `home path` needs a slash after the user name, so a path that ends at the home folder itself is not reported.
+- `AI attribution` goes by name, so a co-author called Claude or Devin is reported too. If you work with one, add
+  `AI attribution: commit message` to `.commit-hygiene`.
 - `.commit-hygiene` is part of the repository, so anyone who can commit to it can allow a rule for every file.
   Review changes to it like any other code.
 - The git hooks can be skipped with `--no-verify`, and they only exist in clones where someone installed them.

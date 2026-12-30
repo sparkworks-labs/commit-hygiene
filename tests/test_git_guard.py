@@ -54,6 +54,33 @@ class GitGuardTest(unittest.TestCase):
                     "bash -c 'git push'", "sh -lc \"git fetch && git push --force\"", "eval git push"):
             self.assertAsks(cmd, force="--force" in cmd)
 
+    def test_push_after_a_line_break_or_joined_separators(self):
+        for cmd in ("ls;\ngit push", "ls &&\ngit push", "ls\n\ngit push", "(cd a; ls);git push", "ls &&\n\n  git push",
+                    "cd x && \\\ngit push", "git \\\n  push"):
+            self.assertAsks(cmd)
+        self.assertAsks("git push \\\n  --force", force=True)
+
+    def test_push_behind_a_wrapper_with_options(self):
+        for cmd in ("sudo -u deploy git push", "nice -n 10 git push", "timeout 60 git push", "env -u CI git push",
+                    "echo origin | xargs git push", "timeout 60 bash -c 'git push'"):
+            self.assertAsks(cmd)
+
+    def test_push_in_a_substitution(self):
+        for cmd in ('OUT="$(git push 2>&1)"', 'echo "`git push`"', "git -C $(pwd) push",
+                    'git -C "$(git rev-parse --show-toplevel)" push', 'echo "$(echo $(git push))"'):
+            self.assertAsks(cmd)
+        self.assertAsks('OUT="$(git push -f 2>&1)"', force=True)
+
+    def test_quote_in_a_comment_does_not_hide_a_push(self):
+        self.assertAsks("# don't wait\ngit push\n# won't fail")
+        self.assertAsks("ls # it's fine\ngit push # isn't it")
+
+    def test_comments_and_messages_that_mention_a_push_pass(self):
+        for cmd in ("# git push", "ls # then git push", "git commit -m 'fix #12: git push docs'",
+                    "git commit -m \"$(cat <<'EOF'\ndocs: say when we push\n\nIt's for git users.\nEOF\n)\"",
+                    "sudo -u deploy git status", "timeout 60 make test"):
+            self.assertPasses(cmd)
+
     def test_other_commands_pass(self):
         for cmd in ("git status", "git commit -m 'push the docs'", "echo git push", "git log --grep=push",
                     "git stash push", "grep -r 'git push' .", "ls", "git pull --rebase"):
